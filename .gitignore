@@ -2,12 +2,16 @@
 build/
 bin/
 out/
+media/*
+tests/*
 .vs/
 .vscode/*
 .vscode/
 !.vscode/settings.json
 !.vscode/tasks.json
 !.vscode/launch.json
+.openclaw/*
+.openclaw/
 x64/
 x86/
 Debug/
@@ -28,3 +32,8 @@ VkAtlas/Release/
 .idea/
 *.user
 *.vcxproj.user
+
+# local UI state
+imgui.ini
+NodeEditor.json
+vka_spec.bin

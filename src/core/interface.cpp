@@ -11,9 +11,9 @@
 
 #include <imgui.h>
 
-#include "../parser/VKACustomParser/VKALexer.hpp"
 #include "../parser/VKACustomParser/VKAParser.hpp"
 #include "../common/vkainfo.h"
+#include "../parser/VKACustomParser/VKAResource.hpp"
 
 #include "../ui/nodeEditor.h"
 
@@ -21,7 +21,9 @@ namespace VKA::CORE::INTERFACE {
 
     static VKA::UI::nodeEditor s_astEditor;
     static VKA::DATA::ASTTree s_currentTree;
+    static VKA::PARSER::RESOURCE::VKAResourceManager s_resourceManager;
     static bool s_showNodeEditor = false;
+    static std::vector<std::string> s_parserDiagnostics;
 
     void renderUI(VKA::DATA::GraphContext& context) {
         ImGuiViewport* viewport = ImGui::GetMainViewport();
@@ -41,6 +43,12 @@ namespace VKA::CORE::INTERFACE {
             }
             ImGui::Separator();
 
+            ImGui::TextDisabled("Vulkan AST | %zu nodes | %zu diagnostics", s_currentTree.astnodes.size(), s_parserDiagnostics.size());
+            if (!s_parserDiagnostics.empty() && ImGui::CollapsingHeader("Parser diagnostics")) {
+                ImGui::BeginChild("Diagnostics", ImVec2(0, 100), true);
+                for (const auto& diagnostic : s_parserDiagnostics) ImGui::TextWrapped("%s", diagnostic.c_str());
+                ImGui::EndChild();
+            }
             s_astEditor.draw(s_currentTree, context);
         }
         else {
@@ -93,25 +101,28 @@ namespace VKA::CORE::INTERFACE {
 
                 
                 if (ImGui::Button("CONVERT", ImVec2(-1, 40))) {
-                    VKA::PARSER::LEXER::VKALexer lexer;
                     VKA::DATA::DataFromParser globalsource;
 
                     s_currentTree.astnodes.clear();
+                    ++s_currentTree.treeid; // invalidate editor IDs and caches, even at equal node counts
+                    s_parserDiagnostics.clear();
                     context.links.clear();
+                    context.pin_map.clear();
 
                     for (auto& path : g_selectedfiles) {
                         std::string sourcecode = readFileToString(path);
                         std::string pathstr = path.string();
 
-                        std::vector<VKA::DATA::Token> tokensfromcode = lexer.tokenize(sourcecode, pathstr, context);
-
-                        VKA::PARSER::CUSTOM::VKAParser parser{ std::move(tokensfromcode), globalsource };
+                        VKA::PARSER::CUSTOM::VKAParser parser{ std::move(sourcecode), pathstr, globalsource, context };
                         parser.parse(s_currentTree);
-
-                        for (const auto& node : s_currentTree.astnodes) {
-                            parser.flatasttree(node.id, UINT32_MAX, s_currentTree, context);
-                        }
                     }
+
+                    s_resourceManager.collect(s_currentTree, context);
+                    VKA_DEBUG_MSG("collected all resources");
+
+                    VKA::PARSER::CUSTOM::VKAParser graphBuilder{ "", "", globalsource };
+                    graphBuilder.buildGraphLayout(s_currentTree, context);
+                    s_parserDiagnostics = globalsource.parserlogs;
 
                     s_showNodeEditor = true;
                     s_astEditor.clearLayout();
@@ -133,11 +144,22 @@ namespace VKA::CORE::INTERFACE {
         case VKA::DATA::ASTNodeType::VariableDecl: return "VariableDecl";
         case VKA::DATA::ASTNodeType::FunctionCall: return "FunctionCall";
         case VKA::DATA::ASTNodeType::Expression:   return "Expression";
+        case VKA::DATA::ASTNodeType::TranslationUnit: return "TranslationUnit";
+        case VKA::DATA::ASTNodeType::FunctionDefinition: return "FunctionDefinition";
+        case VKA::DATA::ASTNodeType::ControlStatement: return "ControlStatement";
+        case VKA::DATA::ASTNodeType::InitializerList: return "InitializerList";
+        case VKA::DATA::ASTNodeType::Declaration: return "Declaration";
+        case VKA::DATA::ASTNodeType::Syntax: return "Syntax";
+        case VKA::DATA::ASTNodeType::VulkanCommandCall: return "VulkanCommandCall";
+        case VKA::DATA::ASTNodeType::VulkanStructInit: return "VulkanStructInit";
+        case VKA::DATA::ASTNodeType::VulkanEnumRef: return "VulkanEnumRef";
+        case VKA::DATA::ASTNodeType::VulkanTypeRef: return "VulkanTypeRef";
+        case VKA::DATA::ASTNodeType::VulkanMemberAccess: return "VulkanMemberAccess";
         default:                                   return "Unknown";
         }
     }
 
-    void drop_callback(GLFWwindow* window, int count, const char** paths) {
+    void drop_callback(GLFWwindow*, int count, const char** paths) {
         for (int i = 0; i < count; i++) {
             g_selectedfiles.push_back(paths[i]);
         }
@@ -152,7 +174,7 @@ namespace VKA::CORE::INTERFACE {
         ofn.hwndOwner = NULL;
         ofn.lpstrFile = szFile;
         ofn.nMaxFile = sizeof(szFile);
-        ofn.lpstrFilter = "All Files\0*.*\0Vulkan XML / C++\0*.xml;*.h;*.hpp;*.cpp\0";
+        ofn.lpstrFilter = "All Files\0*.*\0C++\0*.xml;*.h;*.hpp;*.cpp\0";
         ofn.nFilterIndex = 1;
         ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
 

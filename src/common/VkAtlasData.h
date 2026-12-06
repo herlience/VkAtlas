@@ -41,14 +41,33 @@ namespace VKA::DATA {
 		std::string filepath;
 	};
 
-	struct Symbol {
-		std::string type;
-		std::string name;
-		std::string parentStruct;
-		bool isPtr = false;
-		bool isReferance = false;
-		bool isConst = false;
-		std::string scopeID;
+	struct SymbolEntry {
+		uint32_t declNodeId = UINT32_MAX;
+		uint32_t lastModifiedNodeId = UINT32_MAX;
+		std::string typeName;
+		std::string variableName;
+		std::string scope;
+
+		uint64_t typeID = 0;     // 64-bit FNV-1a Hash
+		uint64_t resolvedValue = 0;
+		bool     isOwnedHandle = false;
+		bool     isDestroyed = false;
+
+		uint64_t values[64] = { 0 };
+		uint64_t assignedMask = 0;
+		uint32_t memberNodeIds[64] = { 0 };
+	};
+
+	enum class TrackedExprKind : uint8_t {
+		StructInit,
+		MemberAssign,
+		VulkanCall
+	};
+
+	struct TrackedExpression {
+		uint32_t nodeId = UINT32_MAX;
+		TrackedExprKind kind;
+		std::string targetSymbolKey;
 	};
 
 	struct MacroDefinition {
@@ -68,7 +87,7 @@ namespace VKA::DATA {
 		std::vector<ASTNode> nodes;
 		std::vector<LinkArrow> connections;
 
-		std::unordered_map<std::string, Symbol> symbolmap;
+		std::unordered_map<std::string, SymbolEntry> symbolmap;
 		std::unordered_map<std::string, MacroDefinition> macromap;
 
 		uint32_t totalfilesparsed = 0;
@@ -116,13 +135,37 @@ namespace VKA::DATA {
 		std::string name;
 	};
 
+	enum class VulkanTypeCategory : uint8_t {
+		Unknown,
+		External,
+		Define,
+		BaseType,
+		Bitmask,
+		Handle,
+		Enum,
+		FuncPointer,
+		Struct,
+		Union
+	};
+
 	// -- AST DATA STRUCTS
 
 	enum class ASTNodeType : uint32_t {
 		Block,
 		VariableDecl,
 		FunctionCall,
-		Expression
+		Expression,
+		TranslationUnit,
+		FunctionDefinition,
+		ControlStatement,
+		InitializerList,
+		Declaration,
+		Syntax,
+		VulkanCommandCall,
+		VulkanStructInit,
+		VulkanEnumRef,
+		VulkanTypeRef,
+		VulkanMemberAccess,
 	};
 
 	struct BlockNodeData {
@@ -145,6 +188,27 @@ namespace VKA::DATA {
 		bool is_address_of = false;
 	};
 
+	struct SyntaxNodeData {
+		std::string syntax_kind;
+		std::string label;
+	};
+
+	struct VulkanStructInitNodeData {
+		std::string struct_type;
+		std::string variable_name;
+		std::vector<uint32_t> member_init_indices;
+	};
+
+	struct VulkanEnumRefNodeData {
+		std::string value_name;
+		std::string owner_enum;
+	};
+
+	struct VulkanTypeRefNodeData {
+		std::string type_name;
+		VulkanTypeCategory category = VulkanTypeCategory::Unknown;
+	};
+
 	// -- AST NODE & TREE
 
 	struct ASTNode {
@@ -153,7 +217,21 @@ namespace VKA::DATA {
 
 		ASTNodeType type = ASTNodeType::Expression;
 
-		std::variant<BlockNodeData, VariableDeclNodeData, FunctionCallNodeData, ExpressionNodeData> data;
+		std::variant<BlockNodeData, VariableDeclNodeData, FunctionCallNodeData, ExpressionNodeData, SyntaxNodeData, VulkanStructInitNodeData, VulkanEnumRefNodeData, VulkanTypeRefNodeData> data;
+
+		std::vector<uint32_t> children_indices;
+		uint32_t parent_id = UINT32_MAX;
+
+		std::string syntax_kind;
+		std::string role; // e.g. condition, consequence, alternative, body, value
+		std::string scope; // enclosing namespace/class/function
+		std::string filepath;
+		std::string source_text; 
+
+		uint32_t column = 0;
+		uint32_t end_line = 0;
+		uint32_t start_byte = 0;
+		uint32_t end_byte = 0;
 
 		float pos_x = 0.0f;
 		float pos_y = 0.0f;
@@ -179,18 +257,7 @@ namespace VKA::DATA {
 
 	// -- XML PARSER DATA
 
-	enum class VulkanTypeCategory : uint8_t {
-		Unknown,
-		External,
-		Define,
-		BaseType,
-		Bitmask,
-		Handle,
-		Enum,
-		FuncPointer,
-		Struct,
-		Union
-	};
+
 
 	struct VulkanVariableSpec {
 		std::string name;

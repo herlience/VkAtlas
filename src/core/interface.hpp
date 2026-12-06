@@ -10,7 +10,7 @@ namespace VKA::CORE::INTERFACE {
 	
 	// MAIN FUNCTIONS 
 	void renderUI(VKA::DATA::GraphContext& context);
-	void drop_callback(GLFWwindow* window, int count, const char** paths);
+	void drop_callback(GLFWwindow*, int count, const char** paths);
 
 	// PRIVATE FUNCTIONS
 	std::string astNodeTypeToString(VKA::DATA::ASTNodeType type);
