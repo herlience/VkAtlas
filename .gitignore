@@ -4,6 +4,7 @@ bin/
 out/
 media/*
 tests/*
+!tests/debugger_tests.cpp
 .vs/
 .vscode/*
 .vscode/

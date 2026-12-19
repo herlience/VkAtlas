@@ -9,7 +9,10 @@ namespace VKA::PARSER::LEXER {
 	{
 	public:
 
-		std::vector<VKA::DATA::Token> tokenize(const std::string& sourcecode, const std::string& filepath, const VKA::DATA::GraphContext& context);
+		std::vector<VKA::DATA::Token> tokenize(const std::string& sourcecode,
+			const std::string& filepath,
+			const VKA::DATA::GraphContext& context
+		);
 
 	private:
 		std::vector<VKA::DATA::Token> tokens;
@@ -26,16 +29,22 @@ namespace VKA::PARSER::LEXER {
 		char peeknext() const;
 		bool match(char expected);
 
-		void addToken(VKA::DATA::Tokentype type, const std::string& text, const std::string& filepath);
+		void addToken(VKA::DATA::Tokentype type,
+			const std::string& text,
+			const std::string& filepath,
+			size_t& cursor,
+			uint32_t tokenstartbyte
+		);
 
 		void parseVk(
 			const VKA::DATA::GraphContext& context,
-			const std::string& filepath
+			const std::string& filepath,
+			uint32_t tokenstartbyte
 		);
 
-		void parseString(const std::string& filepath);
+		void parseString(const std::string& filepath, uint32_t tokenstartbyte);
 
-		void parseDigit(const std::string& filepath);
+		void parseDigit(const std::string& filepath, uint32_t tokenstartbyte);
 	};
 
 }

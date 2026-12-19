@@ -17,6 +17,9 @@
   <ItemGroup>
     <None Include=".gitignore" />
     <None Include="README.md" />
+    <None Include="build.bat">
+      <Filter>Kaynak Dosyalar</Filter>
+    </None>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\common\VkAtlasData.h">
@@ -73,9 +76,6 @@
     <ClInclude Include="src\parser\VKACustomParser\VKALexer.hpp">
       <Filter>Üst Bilgi Dosyaları</Filter>
     </ClInclude>
-    <ClInclude Include="src\parser\VKACustomParser\VKAPreprocessor.hpp">
-      <Filter>Üst Bilgi Dosyaları</Filter>
-    </ClInclude>
     <ClInclude Include="src\parser\VKACustomParser\VKAParser.hpp">
       <Filter>Üst Bilgi Dosyaları</Filter>
     </ClInclude>
@@ -92,6 +92,9 @@
       <Filter>Üst Bilgi Dosyaları</Filter>
     </ClInclude>
     <ClInclude Include="src\parser\VKACustomParser\VKASpecCache.hpp">
+      <Filter>Üst Bilgi Dosyaları</Filter>
+    </ClInclude>
+    <ClInclude Include="src\parser\VKACustomParser\VKAValidUsage.hpp">
       <Filter>Üst Bilgi Dosyaları</Filter>
     </ClInclude>
   </ItemGroup>
@@ -135,9 +138,6 @@
     <ClCompile Include="src\parser\VKACustomParser\VKALexer.cpp">
       <Filter>Kaynak Dosyalar</Filter>
     </ClCompile>
-    <ClCompile Include="src\parser\VKACustomParser\VKAPreprocessor.cpp">
-      <Filter>Kaynak Dosyalar</Filter>
-    </ClCompile>
     <ClCompile Include="src\parser\VKACustomParser\VKAParser.cpp">
       <Filter>Kaynak Dosyalar</Filter>
     </ClCompile>
@@ -160,6 +160,12 @@
       <Filter>Kaynak Dosyalar</Filter>
     </ClCompile>
     <ClCompile Include="src\parser\VKACustomParser\VKADebugger.cpp">
+      <Filter>Kaynak Dosyalar</Filter>
+    </ClCompile>
+    <ClCompile Include="src\parser\VKACustomParser\VKAValidUsage.cpp">
+      <Filter>Kaynak Dosyalar</Filter>
+    </ClCompile>
+    <ClCompile Include="src\parser\VKACustomParser\VKASpecCache.cpp">
       <Filter>Kaynak Dosyalar</Filter>
     </ClCompile>
   </ItemGroup>
