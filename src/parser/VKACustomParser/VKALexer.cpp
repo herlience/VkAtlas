@@ -45,83 +45,93 @@ namespace VKA::PARSER::LEXER {
 					continue;
 				}
 				else {
-					addToken(VKA::DATA::Tokentype::Operator, "/", filepath);
+					const uint32_t start = static_cast<uint32_t>(m_cursor);
 					advance();
+					addToken(VKA::DATA::Tokentype::Operator, "/", filepath, m_cursor, start);
 					continue;
 				}
 			}
 
+			uint32_t tokenstartbyte = static_cast<uint32_t>(m_cursor);
+
 			if (c == '-' && peeknext() == '>') {
-				addToken(VKA::DATA::Tokentype::Operator, "->", filepath);
 				advance(); advance();
+				addToken(VKA::DATA::Tokentype::Operator, "->", filepath, m_cursor, tokenstartbyte);
 				continue;
 			}
 			if (c == ':' && peeknext() == ':') {
-				addToken(VKA::DATA::Tokentype::Operator, "::", filepath);
 				advance(); advance();
+				addToken(VKA::DATA::Tokentype::Operator, "::", filepath, m_cursor, tokenstartbyte);
 				continue;
 			}
 
 			if (c == '{' || c == '[' || c == ']' || c == '}' || c == '.' || c == '=' ||
 				c == '(' || c == ')' || c == ';' || c == ',' || c == '*' || c == '+' || c == '-') {
-				addToken(VKA::DATA::Tokentype::Operator, std::string(1, c), filepath);
 				advance();
+				addToken(VKA::DATA::Tokentype::Operator, std::string(1, c), filepath, m_cursor, tokenstartbyte);
 				continue;
 			}
 
 			if (c == '"') {
-				parseString(filepath);
+				parseString(filepath, tokenstartbyte);
 				continue;
 			}
 
 			if (isalpha(c) || c == '_') {
-				parseVk(context, filepath);
+				parseVk(context, filepath, tokenstartbyte);
 				continue;
 			}
 
 			if (c == '<') {
 				advance();
-				if (match('<')) addToken(VKA::DATA::Tokentype::Operator, "<<", filepath);
-				else if (match('=')) addToken(VKA::DATA::Tokentype::Operator, "<=", filepath);
-				else addToken(VKA::DATA::Tokentype::Operator, "<", filepath);
+				if (match('<')) addToken(VKA::DATA::Tokentype::Operator, "<<", filepath, m_cursor, tokenstartbyte);
+				else if (match('=')) addToken(VKA::DATA::Tokentype::Operator, "<=", filepath, m_cursor, tokenstartbyte);
+				else addToken(VKA::DATA::Tokentype::Operator, "<", filepath, m_cursor, tokenstartbyte);
 				continue;
 			}
 
 			if (c == '>') {
 				advance();
-				if (match('>')) addToken(VKA::DATA::Tokentype::Operator, ">>", filepath);
-				else if (match('=')) addToken(VKA::DATA::Tokentype::Operator, ">=", filepath);
-				else addToken(VKA::DATA::Tokentype::Operator, ">", filepath);
+				if (match('>')) addToken(VKA::DATA::Tokentype::Operator, ">>", filepath, m_cursor, tokenstartbyte);
+				else if (match('=')) addToken(VKA::DATA::Tokentype::Operator, ">=", filepath, m_cursor, tokenstartbyte);
+				else addToken(VKA::DATA::Tokentype::Operator, ">", filepath, m_cursor, tokenstartbyte);
 				continue;
 			}
 
 			if (c == '&') {
 				advance();
-				if (match('&')) addToken(VKA::DATA::Tokentype::Operator, "&&", filepath);
-				else addToken(VKA::DATA::Tokentype::Operator, "&", filepath);
+				if (match('&')) addToken(VKA::DATA::Tokentype::Operator, "&&", filepath, m_cursor, tokenstartbyte);
+				else addToken(VKA::DATA::Tokentype::Operator, "&", filepath, m_cursor, tokenstartbyte);
 				continue;
 			}
 
 			if (c == '|') {
 				advance();
-				if (match('|')) addToken(VKA::DATA::Tokentype::Operator, "||", filepath);
-				else addToken(VKA::DATA::Tokentype::Operator, "|", filepath);
+				if (match('|')) addToken(VKA::DATA::Tokentype::Operator, "||", filepath, m_cursor, tokenstartbyte);
+				else addToken(VKA::DATA::Tokentype::Operator, "|", filepath, m_cursor, tokenstartbyte);
 				continue;
 			}
 
 			if (c == '#') {
 				std::string directive;
+				directive.push_back(c);
 				while (m_cursor < m_source.length()) {
 					char current = peek();
-					if (isCharSpace(current) || current == '\n' || current == '<' || current == '"') break;
+					if (current == '\\') {
+						directive.push_back(advance());
+						if (m_cursor < m_source.length() && peek() == '\r') directive.push_back(advance());
+						if (m_cursor < m_source.length() && peek() == '\n') directive.push_back(advance());
+						continue;
+					}
+					if (current == '\n' || current == '\r') break;
 					directive.push_back(advance());
 				}
-				addToken(VKA::DATA::Tokentype::Macro, directive, filepath);
+				addToken(VKA::DATA::Tokentype::Macro, directive, filepath, m_cursor, tokenstartbyte);
 				continue;
 			}
 
 			if (isDigit(c)) {
-				parseDigit(filepath);
+				parseDigit(filepath, tokenstartbyte);
 				continue;
 			}
 
@@ -167,18 +177,20 @@ namespace VKA::PARSER::LEXER {
 		return true;
 	}
 
-	void VKALexer::addToken(VKA::DATA::Tokentype type, const std::string& text, const std::string& filepath) {
+	void VKALexer::addToken(VKA::DATA::Tokentype type, const std::string& text, const std::string& filepath, size_t& cursor, uint32_t tokenstartbyte) {
 		VKA::DATA::Token t;
 		t.type = type;
 		t.filepath = filepath;
 		t.text = text;
 		t.line = line;
 		t.column = column;
+		t.startByte = tokenstartbyte;
+		t.endByte = static_cast<uint32_t>(cursor);
 
 		tokens.push_back(t);
 	}
 
-	void VKALexer::parseVk(const VKA::DATA::GraphContext& context, const std::string& filepath) {
+	void VKALexer::parseVk(const VKA::DATA::GraphContext& context, const std::string& filepath, uint32_t tokenstartbyte) {
 		std::string kelime;
 
 		while (m_cursor < m_source.length()) {
@@ -187,7 +199,7 @@ namespace VKA::PARSER::LEXER {
 				c == '{' || c == '}' || c == '[' || c == ']' ||
 				c == ';' || c == '(' || c == ')' || c == '<' || c == '>' ||
 				c == '.' || c == '=' || c == ',' || c == '*' || c == '&' ||
-				c == '+' || c == '-' || c == '/' || c == ':') {
+				c == '+' || c == '-' || c == '/' || c == ':' || c == '|' || c == '!') {
 				break;
 			}
 			kelime.push_back(c);
@@ -203,23 +215,23 @@ namespace VKA::PARSER::LEXER {
 
 		if (isVulkanPrefix) {
 			if (context.commandspecs.find(kelime) != context.commandspecs.end()) {
-				addToken(VKA::DATA::Tokentype::Vkcommand, kelime, filepath);
+				addToken(VKA::DATA::Tokentype::Vkcommand, kelime, filepath, m_cursor, tokenstartbyte);
 				return;
 			}
 			if (context.enumspecs.find(kelime) != context.enumspecs.end()) {
-				addToken(VKA::DATA::Tokentype::Vkenum, kelime, filepath);
+				addToken(VKA::DATA::Tokentype::Vkenum, kelime, filepath, m_cursor, tokenstartbyte);
 				return;
 			}
 			if (context.typespecs.find(kelime) != context.typespecs.end()) {
-				addToken(VKA::DATA::Tokentype::Vktype, kelime, filepath);
+				addToken(VKA::DATA::Tokentype::Vktype, kelime, filepath, m_cursor, tokenstartbyte);
 				return;
 			}
 		}
 
-		addToken(VKA::DATA::Tokentype::Identifier, kelime, filepath);
+		addToken(VKA::DATA::Tokentype::Identifier, kelime, filepath, m_cursor, tokenstartbyte);
 	}
 
-	void VKALexer::parseString(const std::string& filepath) {
+	void VKALexer::parseString(const std::string& filepath, uint32_t tokenstartbyte) {
 		advance(); 
 		std::string strcontext;
 
@@ -245,10 +257,10 @@ namespace VKA::PARSER::LEXER {
 			strcontext.push_back(advance());
 		}
 
-		addToken(VKA::DATA::Tokentype::StringLiteral, strcontext, filepath);
+		addToken(VKA::DATA::Tokentype::StringLiteral, strcontext, filepath, m_cursor, tokenstartbyte);
 	}
 
-	void VKALexer::parseDigit(const std::string& filepath) {
+	void VKALexer::parseDigit(const std::string& filepath, uint32_t tokenstartbyte) {
 		std::string digit;
 		bool isfloat = false;
 
@@ -272,10 +284,10 @@ namespace VKA::PARSER::LEXER {
 		}
 
 		if (isfloat) {
-			addToken(VKA::DATA::Tokentype::FloatLiteral, digit, filepath);
+			addToken(VKA::DATA::Tokentype::FloatLiteral, digit, filepath, m_cursor, tokenstartbyte);
 		}
 		else {
-			addToken(VKA::DATA::Tokentype::IntegerLiteral, digit, filepath);
+			addToken(VKA::DATA::Tokentype::IntegerLiteral, digit, filepath, m_cursor, tokenstartbyte);
 		}
 	}
 }

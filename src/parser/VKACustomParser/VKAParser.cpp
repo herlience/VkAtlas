@@ -1,316 +1,826 @@
 #include "VKAParser.hpp"
+#include "VKALexer.hpp"
 #include "../../common/vkainfo.h"
 
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+
+using namespace VKA::DATA;
+
 namespace VKA::PARSER::CUSTOM {
-    VKAParser::VKAParser(std::vector<VKA::DATA::Token> tokenList, VKA::DATA::DataFromParser& globalData)
-        : m_tokens(std::move(tokenList)), m_globalData(globalData) {
-        m_nextNodeId = m_globalData.nodes.size() + 1;
+
+    constexpr uint32_t kNoNode = UINT32_MAX;
+
+    // -- HELPFUL FUNCTIONS
+
+    static inline bool isWhitespace(char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r';
     }
 
-    void VKAParser::parse(VKA::DATA::ASTTree& tree) {
-        try {
-            while (!isAtEnd()) {
-                VKA::DATA::Token current = peek();
+    static std::string trimText(std::string_view text) {
+        size_t begin = 0;
+        size_t end = text.size();
+        while (begin < end && isWhitespace(text[begin])) ++begin;
+        while (end > begin && isWhitespace(text[end - 1])) --end;
+        return std::string(text.substr(begin, end - begin));
+    }
 
-                if (current.type == VKA::DATA::Tokentype::Vkcommand) {
-                    parseFunction(tree);
-                }
-                else if (current.type == VKA::DATA::Tokentype::Vktype || current.type == VKA::DATA::Tokentype::Identifier) {
-                    if (m_cursor + 1 < m_tokens.size() && m_tokens[m_cursor + 1].text == "(") {
-                        parseFunction(tree);
-                    }
-                    else {
-                        parseVariable(tree);
-                    }
-                }
-                else {
-                    advance();
-                }
+    static std::string collapseToSingleLine(std::string_view text) {
+        std::string result;
+        result.reserve(text.size());
+        bool pendingSpace = false;
+
+        for (char c : text) {
+            if (isWhitespace(c)) {
+                pendingSpace = !result.empty();
+                continue;
             }
+            if (pendingSpace) {
+                result.push_back(' ');
+                pendingSpace = false;
+            }
+            result.push_back(c);
         }
-        catch (const std::exception& e) {
-            VKA_ERROR(ErrorTypeToString(ErrorType::VKA_PARSER_ERROR), "Failed to parse AST! : " << e.what());
+        return result;
+    }
+
+    static std::string_view extractMacroDirective(std::string_view macroText) {
+        size_t pos = 0;
+        while (pos < macroText.size() && (macroText[pos] == '#' || macroText[pos] == ' ' || macroText[pos] == '\t')) {
+            ++pos;
+        }
+        size_t end = pos;
+        while (end < macroText.size() && !isWhitespace(macroText[end])) {
+            ++end;
+        }
+        return macroText.substr(pos, end - pos);
+    }
+
+    static bool isControlKeyword(std::string_view text) {
+        static const std::unordered_set<std::string_view> keywords = {
+            "if", "else", "for", "while", "do", "switch", "case", "default", "return", "break", "continue"
+        };
+        return keywords.count(text) != 0;
+    }
+
+    // -- AST PARSER INITIALIZERS
+
+    VKAParser::VKAParser(std::string source, std::string filepath, DataFromParser& globalData)
+        : m_source(std::move(source)), m_filepath(std::move(filepath)), m_globalData(globalData) {
+    }
+
+    VKAParser::VKAParser(std::string source, std::string filepath, DataFromParser& globalData, const GraphContext& context)
+        : m_source(std::move(source)), m_filepath(std::move(filepath)), m_globalData(globalData), m_context(&context) {
+    }
+
+    void VKAParser::parse(ASTTree& tree, const GraphContext& context) {
+        m_context = &context;
+        parse(tree);
+    }
+
+    void VKAParser::parse(ASTTree& tree) {
+        const size_t initialNodeCount = tree.astnodes.size();
+        const uint32_t initialPinId = m_globalData.nextpinid;
+
+        m_nextNodeId = 1;
+        for (const ASTNode& node : tree.astnodes) {
+            m_nextNodeId = std::max(m_nextNodeId, node.id + 1);
+        }
+
+        try {
+            VKA::PARSER::LEXER::VKALexer lexer;
+            const GraphContext emptyContext{};
+            m_tokens = lexer.tokenize(m_source, m_filepath, m_context ? *m_context : emptyContext);
+
+            const uint32_t rootId = addNode(
+                tree, ASTNodeType::TranslationUnit, "translation_unit",
+                0, static_cast<uint32_t>(m_source.size()), kNoNode, "file", "",
+                SyntaxNodeData{ "translation_unit", m_filepath.empty() ? "Vulkan source" : m_filepath }
+            );
+
+            parseTokenRange(tree, 0, m_tokens.size(), rootId, "");
+
+            ++m_globalData.totalfilesparsed;
+            m_globalData.totallinesparsed += static_cast<uint32_t>(std::count(m_source.begin(), m_source.end(), '\n')) + (m_source.empty() ? 0u : 1u);
+        }
+        catch (const std::exception& error) {
+            VKA_ERROR(ErrorType::VKA_PARSER_ERROR, m_filepath << ": " << error.what());
+            tree.astnodes.resize(initialNodeCount);
+            m_globalData.nextpinid = initialPinId;
+
+            ASTNode failureNode;
+            failureNode.id = m_nextNodeId;
+            failureNode.type = ASTNodeType::TranslationUnit;
+            failureNode.syntax_kind = "translation_unit";
+            failureNode.data = SyntaxNodeData{ "translation_unit", m_filepath };
+            failureNode.filepath = m_filepath;
+            failureNode.source_text = m_source;
+            failureNode.start_byte = 0;
+            failureNode.end_byte = static_cast<uint32_t>(m_source.size());
+            failureNode.line = 1;
+            failureNode.column = 1;
+            failureNode.end_line = 1;
+            failureNode.status = NodeStatus::Error;
+            failureNode.statusMsg = error.what();
+            failureNode.input_pin_id = m_globalData.nextpinid++;
+            failureNode.output_pin_id = m_globalData.nextpinid++;
+            tree.astnodes.push_back(std::move(failureNode));
+            m_globalData.parserlogs.push_back(m_filepath + ": " + error.what());
         }
     }
 
-    // -- PARSER FUNCTIONS 
+    // -- MANAGING NODES AND SOURCES
 
-    void VKAParser::parseFunction(VKA::DATA::ASTTree& tree) {
-        VKA::DATA::Token funcToken = advance();
+    std::string VKAParser::sourceSlice(uint32_t startByte, uint32_t endByte) const {
+        if (startByte > endByte || endByte > m_source.size()) return {};
+        return m_source.substr(startByte, endByte - startByte);
+    }
 
-        VKA::DATA::ASTNode funcNode;
-        funcNode.type = VKA::DATA::ASTNodeType::FunctionCall;
-        funcNode.input_pin_id = m_globalData.nextpinid++;
-        funcNode.output_pin_id = m_globalData.nextpinid++;
+    std::string VKAParser::tokenTextRange(size_t beginIdx, size_t endIdx) const {
+        if (beginIdx >= endIdx || beginIdx >= m_tokens.size()) return {};
+        return trimText(sourceSlice(m_tokens[beginIdx].startByte, m_tokens[endIdx - 1].endByte));
+    }
 
-        funcNode.line = funcToken.line; 
+    size_t VKAParser::treeIndexOf(const ASTTree& tree, uint32_t nodeId) const {
+        for (size_t i = tree.astnodes.size(); i-- > 0;) {
+            if (tree.astnodes[i].id == nodeId) return i;
+        }
+        throw std::runtime_error("internal AST parent not found");
+    }
 
-        VKA::DATA::FunctionCallNodeData calldata;
-        calldata.function_name = funcToken.text;
+    void VKAParser::setSourceLocation(ASTNode& node) const {
+        node.line = 1;
+        node.column = 1;
+        node.end_line = 1;
+        uint32_t curLine = 1;
+        uint32_t curCol = 1;
 
-        if (peek().text == "(") advance();
+        for (uint32_t i = 0; i < node.end_byte && i < m_source.size(); ++i) {
+            if (i == node.start_byte) {
+                node.line = curLine;
+                node.column = curCol;
+            }
+            if (m_source[i] == '\n') { ++curLine; curCol = 1; }
+            else { ++curCol; }
+        }
 
-        std::vector<uint32_t> argument_indices;
+        if (node.start_byte == node.end_byte) {
+            node.line = curLine;
+            node.column = curCol;
+        }
+        node.end_line = curLine;
+    }
 
-        while (!isAtEnd() && peek().text != ")") {
-            if (peek().text == "," || peek().text == " " || peek().text == "\t") {
-                advance();
+    uint32_t VKAParser::addNode(
+        ASTTree& tree, ASTNodeType nodeType, std::string syntaxKind,
+        uint32_t startByte, uint32_t endByte, uint32_t parentNodeId,
+        std::string role, std::string scope, decltype(ASTNode::data) nodeData)
+    {
+        ASTNode node;
+        node.id = m_nextNodeId++;
+        node.parent_id = parentNodeId;
+        node.type = nodeType;
+        node.syntax_kind = std::move(syntaxKind);
+        node.role = std::move(role);
+        node.scope = std::move(scope);
+        node.filepath = m_filepath;
+        node.start_byte = startByte;
+        node.end_byte = endByte;
+        node.source_text = sourceSlice(startByte, endByte);
+        node.input_pin_id = m_globalData.nextpinid++;
+        node.output_pin_id = m_globalData.nextpinid++;
+        node.data = std::move(nodeData);
+        setSourceLocation(node);
+
+        const uint32_t createdId = node.id;
+        tree.astnodes.push_back(std::move(node));
+
+        if (parentNodeId != kNoNode) {
+            ASTNode& parent = tree.astnodes[treeIndexOf(tree, parentNodeId)];
+            parent.children_indices.push_back(createdId);
+            if (auto* block = std::get_if<BlockNodeData>(&parent.data)) block->statements_indices.push_back(createdId);
+            if (auto* structInit = std::get_if<VulkanStructInitNodeData>(&parent.data)) structInit->member_init_indices.push_back(createdId);
+        }
+
+        return createdId;
+    }
+
+    size_t VKAParser::matchingTokenForward(size_t openIdx, size_t endIdx, const std::string& left, const std::string& right) const {
+        int depth = 0;
+        uint32_t ppBraceStack[64] = {};
+        uint32_t ppDepth = 0;
+
+        for (size_t i = openIdx; i < endIdx; ++i) {
+            if (left == "{" && m_tokens[i].type == Tokentype::Macro) {
+                std::string_view dir = extractMacroDirective(m_tokens[i].text);
+                if (dir == "if" || dir == "ifdef" || dir == "ifndef") {
+                    if (ppDepth < 64) ppBraceStack[ppDepth++] = static_cast<uint32_t>(depth);
+                }
+                else if (dir == "else" || dir == "elif") {
+                    if (ppDepth > 0) depth = static_cast<int>(ppBraceStack[ppDepth - 1]);
+                }
+                else if (dir == "endif") {
+                    if (ppDepth > 0) --ppDepth;
+                }
                 continue;
             }
 
-            uint32_t argIndex = static_cast<uint32_t>(tree.astnodes.size());
-
-            VKA::DATA::ASTNode argNode;
-            argNode.id = argIndex;
-            argNode.type = VKA::DATA::ASTNodeType::Expression;
-            argNode.input_pin_id = m_globalData.nextpinid++;
-            argNode.output_pin_id = m_globalData.nextpinid++;
-            argNode.data = VKA::DATA::ExpressionNodeData{ .text = peek().text };
-
-            argNode.line = peek().line; 
-
-            tree.astnodes.push_back(argNode);
-            argument_indices.push_back(argIndex);
-
-            advance();
+            const std::string& text = m_tokens[i].text;
+            if (text == left) ++depth;
+            else if (text == right && --depth == 0) return i;
         }
-
-        if (!isAtEnd() && peek().text == ")") advance();
-
-        calldata.arguments_indices = argument_indices;
-        funcNode.data = calldata;
-        funcNode.id = static_cast<uint32_t>(tree.astnodes.size());
-
-        tree.astnodes.push_back(funcNode);
+        return endIdx;
     }
 
-    void VKAParser::parseVariable(VKA::DATA::ASTTree& tree) {
-        VKA::DATA::Token startToken = advance();
-        std::string var_type = startToken.text;
-        uint32_t currentLine = startToken.line;
+    size_t VKAParser::statementEndToken(size_t beginIdx, size_t endIdx) const {
+        int parenDepth = 0;
+        int braceDepth = 0;
+        int bracketDepth = 0;
 
-        std::string var_name = "";
-        if (!isAtEnd() && peek().type == VKA::DATA::Tokentype::Identifier) {
-            var_name = advance().text;
-        }
+        int ppBraceStack[64] = {};
+        uint32_t ppDepth = 0;
 
-        uint32_t init_expr_index = UINT32_MAX;
-
-        if (!isAtEnd() && peek().text == "=") {
-            advance();
-            if (peek().type == VKA::DATA::Tokentype::Vkcommand) {
-                init_expr_index = static_cast<uint32_t>(tree.astnodes.size());
-                parseFunction(tree);
+        for (size_t i = beginIdx; i < endIdx; ++i) {
+            if (m_tokens[i].type == Tokentype::Macro) {
+                std::string_view dir = extractMacroDirective(m_tokens[i].text);
+                if (dir == "if" || dir == "ifdef" || dir == "ifndef") {
+                    if (ppDepth < 64) ppBraceStack[ppDepth++] = braceDepth;
+                }
+                else if (dir == "else" || dir == "elif") {
+                    if (ppDepth > 0) braceDepth = ppBraceStack[ppDepth - 1];
+                }
+                else if (dir == "endif") {
+                    if (ppDepth > 0) --ppDepth;
+                }
+                continue;
             }
-            else if (!isAtEnd()) {
-                init_expr_index = static_cast<uint32_t>(tree.astnodes.size());
 
-                VKA::DATA::ASTNode exprNode;
-                exprNode.id = init_expr_index;
-                exprNode.type = VKA::DATA::ASTNodeType::Expression;
-                exprNode.input_pin_id = m_globalData.nextpinid++;
-                exprNode.output_pin_id = m_globalData.nextpinid++;
-                exprNode.data = VKA::DATA::ExpressionNodeData{ .text = peek().text };
-                exprNode.line = peek().line;
+            const std::string& text = m_tokens[i].text;
+            if (text == "(") ++parenDepth;
+            else if (text == ")") --parenDepth;
+            else if (text == "{") ++braceDepth;
+            else if (text == "}") {
+                if (braceDepth == 0) return i;
+                --braceDepth;
+            }
+            else if (text == "[") ++bracketDepth;
+            else if (text == "]") --bracketDepth;
+            else if (text == ";" && parenDepth == 0 && braceDepth == 0 && bracketDepth == 0) return i + 1;
+        }
 
-                tree.astnodes.push_back(exprNode);
-                advance();
+        return endIdx;
+    }
+
+    // -- PARSING RULES
+
+    void VKAParser::parseTokenRange(ASTTree& tree, size_t beginIdx, size_t endIdx, uint32_t parentId, const std::string& scope) {
+        size_t i = beginIdx;
+        while (i < endIdx) {
+            if (m_tokens[i].type == Tokentype::Macro) {
+                addNode(
+                    tree, ASTNodeType::Syntax, "preprocessor",
+                    m_tokens[i].startByte, m_tokens[i].endByte,
+                    parentId, "", scope,
+                    SyntaxNodeData{ "preprocessor", collapseToSingleLine(m_tokens[i].text) }
+                );
+                ++i;
+                continue;
+            }
+
+            if (m_tokens[i].text == "namespace" && i + 2 < endIdx) {
+                i = parseNamespace(tree, i, endIdx, parentId, scope);
+                continue;
+            }
+
+            if (m_tokens[i].text == "extern" && i + 1 < endIdx) {
+                i = parseExtern(tree, i, endIdx, parentId, scope);
+                continue;
+            }
+
+            if (m_tokens[i].text == "{" || m_tokens[i].text == "}") {
+                ++i;
+                continue;
+            }
+
+            const size_t fnEnd = tryParseFunction(tree, i, endIdx, parentId, scope);
+            if (fnEnd != i) {
+                i = fnEnd;
+                continue;
+            }
+
+            if (isControlKeyword(m_tokens[i].text)) {
+                i = parseControlStatement(tree, i, endIdx, parentId, scope);
+                continue;
+            }
+
+            const size_t stmtEnd = statementEndToken(i, endIdx);
+            parseStatement(tree, i, stmtEnd, parentId, scope);
+            i = std::max(stmtEnd, i + 1);
+        }
+    }
+
+    size_t VKAParser::parseNamespace(ASTTree& tree, size_t nsIdx, size_t endIdx, uint32_t parentId, const std::string& scope) {
+        size_t openBrace = nsIdx + 1;
+        while (openBrace < endIdx && m_tokens[openBrace].text != "{") ++openBrace;
+        if (openBrace == endIdx) return nsIdx + 1;
+
+        const size_t closeBrace = matchingTokenForward(openBrace, endIdx, "{", "}");
+        const std::string nsName = tokenTextRange(nsIdx + 1, openBrace);
+        const uint32_t nsNodeId = addNode(
+            tree, ASTNodeType::Declaration, "namespace",
+            m_tokens[nsIdx].startByte, closeBrace < endIdx ? m_tokens[closeBrace].endByte : m_tokens[openBrace].endByte,
+            parentId, "", scope, SyntaxNodeData{ "namespace", "namespace " + nsName }
+        );
+
+        const std::string childScope = scope.empty() ? nsName : scope + "::" + nsName;
+        if (closeBrace <= endIdx) parseTokenRange(tree, openBrace + 1, closeBrace, nsNodeId, childScope);
+        return closeBrace < endIdx ? closeBrace + 1 : endIdx;
+    }
+
+    size_t VKAParser::parseExtern(VKA::DATA::ASTTree& tree, size_t extIdx, size_t endIdx, uint32_t parentId, const std::string& scope) {
+        size_t cursor = extIdx + 1;
+
+        if (cursor < endIdx && m_tokens[cursor].type == VKA::DATA::Tokentype::StringLiteral) {
+            ++cursor;
+        }
+
+        if (cursor < endIdx && m_tokens[cursor].text == "{") {
+            const size_t openBrace = cursor;
+            const size_t closeBrace = matchingTokenForward(openBrace, endIdx, "{", "}");
+            const uint32_t endByte = closeBrace < endIdx ? m_tokens[closeBrace].endByte : m_tokens[openBrace].endByte;
+            const std::string label = collapseToSingleLine(tokenTextRange(extIdx, openBrace));
+
+            const uint32_t externNodeId = addNode(
+                tree, ASTNodeType::Declaration, "extern_linkage",
+                m_tokens[extIdx].startByte, endByte,
+                parentId, "linkage", scope,
+                SyntaxNodeData{ "extern_linkage", label }
+            );
+
+            const uint32_t blockId = addNode(
+                tree, ASTNodeType::Block, "block",
+                m_tokens[openBrace].startByte, endByte,
+                externNodeId, "body", scope, BlockNodeData{}
+            );
+
+            if (closeBrace <= endIdx) {
+                parseTokenRange(tree, openBrace + 1, closeBrace, blockId, scope);
+            }
+            return closeBrace < endIdx ? closeBrace + 1 : endIdx;
+        }
+
+        const size_t stmtEnd = statementEndToken(extIdx, endIdx);
+        addNode(
+            tree, ASTNodeType::Declaration, "extern_declaration",
+            m_tokens[extIdx].startByte, m_tokens[stmtEnd - 1].endByte,
+            parentId, "", scope,
+            SyntaxNodeData{ "extern_declaration", collapseToSingleLine(tokenTextRange(extIdx, stmtEnd)) }
+        );
+        return stmtEnd;
+    }
+
+    size_t VKAParser::tryParseFunction(ASTTree& tree, size_t beginIdx, size_t endIdx, uint32_t parentId, const std::string& scope) {
+        for (size_t openParen = beginIdx; openParen < endIdx && openParen < beginIdx + 32; ++openParen) {
+            if (m_tokens[openParen].text == ";" || m_tokens[openParen].text == "{" || m_tokens[openParen].text == "=") return beginIdx;
+            if (m_tokens[openParen].text != "(") continue;
+            if (openParen == beginIdx) return beginIdx;
+
+            const size_t closeParen = matchingTokenForward(openParen, endIdx, "(", ")");
+            if (closeParen == endIdx) continue;
+
+            size_t afterParen = closeParen + 1;
+            while (afterParen < endIdx) {
+                const std::string& t = m_tokens[afterParen].text;
+                if (t == "const" || t == "volatile" || t == "override" || t == "final" || t == "&" || t == "&&") {
+                    ++afterParen;
+                }
+                else if (t == "noexcept") {
+                    ++afterParen;
+                    if (afterParen < endIdx && m_tokens[afterParen].text == "(") {
+                        afterParen = matchingTokenForward(afterParen, endIdx, "(", ")") + 1;
+                    }
+                }
+                else {
+                    break;
+                }
+            }
+
+            if (afterParen >= endIdx || m_tokens[afterParen].text != "{") continue;
+
+            size_t nameIdx = openParen - 1;
+            while (nameIdx >= beginIdx + 2 && m_tokens[nameIdx - 1].text == "::") nameIdx -= 2;
+            const std::string fnName = tokenTextRange(nameIdx, openParen);
+            const std::string returnType = nameIdx > beginIdx ? m_tokens[nameIdx - 1].text : "";
+            const bool noParameters = closeParen == openParen + 1 ||
+                (closeParen == openParen + 2 && m_tokens[openParen + 1].text == "void");
+            if (fnName == "if" || fnName == "for" || fnName == "while" || fnName == "switch") return beginIdx;
+
+            const size_t openBrace = afterParen;
+            const size_t closeBrace = matchingTokenForward(openBrace, endIdx, "{", "}");
+            const uint32_t endByte = closeBrace < endIdx ? m_tokens[closeBrace].endByte : m_tokens[openBrace].endByte;
+
+            const uint32_t fnNodeId = addNode(
+                tree, ASTNodeType::FunctionDefinition, "function_definition",
+                m_tokens[beginIdx].startByte, endByte, parentId, "", scope,
+                FunctionDefinitionNodeData{ fnName, returnType, noParameters }
+            );
+
+            const std::string childScope = scope.empty() ? fnName : scope + "::" + fnName;
+            const uint32_t blockNodeId = addNode(
+                tree, ASTNodeType::Block, "block",
+                m_tokens[openBrace].startByte, endByte, fnNodeId, "body", childScope, BlockNodeData{}
+            );
+
+            if (closeBrace <= endIdx) parseTokenRange(tree, openBrace + 1, closeBrace, blockNodeId, childScope);
+            return closeBrace < endIdx ? closeBrace + 1 : endIdx;
+        }
+        return beginIdx;
+    }
+
+    size_t VKAParser::parseControlStatement(ASTTree& tree, size_t beginIdx, size_t endIdx, uint32_t parentId, const std::string& scope) {
+        size_t body = beginIdx + 1;
+        const bool condition = body < endIdx && m_tokens[body].text == "(";
+        if (condition) {
+            const size_t close = matchingTokenForward(body, endIdx, "(", ")");
+            if (close < endIdx) body = close + 1;
+        }
+        const bool block = body < endIdx && m_tokens[body].text == "{" && m_tokens[beginIdx].text != "return";
+        const size_t ctrlEnd = block ? std::min(matchingTokenForward(body, endIdx, "{", "}") + 1, endIdx)
+                                     : statementEndToken(beginIdx, endIdx);
+        const std::string kind = m_tokens[beginIdx].text + "_statement";
+
+        const uint32_t ctrlNodeId = addNode(
+            tree, ASTNodeType::ControlStatement, kind,
+            m_tokens[beginIdx].startByte, m_tokens[ctrlEnd - 1].endByte,
+            parentId, "", scope, SyntaxNodeData{ kind, collapseToSingleLine(tokenTextRange(beginIdx, ctrlEnd)) }
+        );
+
+        if (kind == "return_statement" && body < ctrlEnd) {
+            const auto fnId = tree.astnodes[treeIndexOf(tree, parentId)].parent_id;
+            if (fnId != kNoNode) {
+                const auto* fn = std::get_if<FunctionDefinitionNodeData>(&tree.astnodes[treeIndexOf(tree, fnId)].data);
+                if (fn && m_context && m_context->structspecs.count(fn->return_type)) {
+                    const std::string type = fn->return_type;
+                    const size_t start = body + (m_tokens[body].text == type ? 1 : 0);
+                    if (start < ctrlEnd && m_tokens[start].text == "{")
+                        parseInitializer(tree, start, ctrlEnd - 1, ctrlNodeId, scope, type, "");
+                }
             }
         }
 
-        while (!isAtEnd() && peek().text != ";") {
-            advance();
+        const size_t scanEnd = (condition || block || kind == "else_statement") ? body : ctrlEnd;
+        for (size_t i = beginIdx + 1; i + 1 < scanEnd; ++i) {
+            if (m_tokens[i].type == Tokentype::Vkcommand && m_tokens[i + 1].text == "(")
+                parseCommandCall(tree, i, scanEnd, ctrlNodeId, scope, condition ? "condition" : "value");
         }
-        if (!isAtEnd() && peek().text == ";") {
-            advance();
+        if (block) {
+            const uint32_t blockId = addNode(tree, ASTNodeType::Block, "block", m_tokens[body].startByte,
+                m_tokens[ctrlEnd - 1].endByte, ctrlNodeId, "body", scope, BlockNodeData{});
+            parseTokenRange(tree, body + 1, ctrlEnd - 1, blockId, scope);
         }
-
-        VKA::DATA::ASTNode varNode;
-        varNode.id = static_cast<uint32_t>(tree.astnodes.size());
-        varNode.type = VKA::DATA::ASTNodeType::VariableDecl;
-        varNode.input_pin_id = m_globalData.nextpinid++;
-        varNode.output_pin_id = m_globalData.nextpinid++;
-
-        varNode.line = currentLine; 
-
-        VKA::DATA::VariableDeclNodeData declData;
-        declData.type = var_type;
-        declData.name = var_name;
-        declData.init_expression = init_expr_index;
-
-        varNode.data = declData;
-        tree.astnodes.push_back(varNode);
+        else if ((condition || kind == "else_statement") && body < ctrlEnd) {
+            if (isControlKeyword(m_tokens[body].text))
+                return parseControlStatement(tree, body, endIdx, ctrlNodeId, scope);
+            parseStatement(tree, body, ctrlEnd, ctrlNodeId, scope);
+        }
+        return ctrlEnd;
     }
 
-    // -- PRIVATE FUNCTIONS
-    bool VKAParser::isAtEnd() const {
-        return m_cursor >= m_tokens.size() || m_tokens[m_cursor].type == VKA::DATA::Tokentype::Unknown;
-    }
+    void VKAParser::parseStatement(ASTTree& tree, size_t beginIdx, size_t endIdx, uint32_t parentId, const std::string& scope) {
+        if (beginIdx >= endIdx) return;
+        if (tryParseDeclaration(tree, beginIdx, endIdx, parentId, scope)) return;
+        if (tryParseMemberAssignment(tree, beginIdx, endIdx, parentId, scope)) return;
 
-    VKA::DATA::Token VKAParser::peek() const {
-        if (isAtEnd()) {
-            return VKA::DATA::Token{ VKA::DATA::Tokentype::Unknown, "EOF", 0, 0, "" };
-        }
-        return m_tokens[m_cursor];
-    }
+        for (size_t i = beginIdx; i + 1 < endIdx; ++i) {
+            const auto& tok = m_tokens[i];
+            const bool isCmd = tok.type == Tokentype::Vkcommand
+                || (m_context && m_context->commandspecs.count(tok.text))
+                || (tok.text.size() > 2 && tok.text[0] == 'v' && tok.text[1] == 'k' && std::isupper(static_cast<unsigned char>(tok.text[2])));
 
-    VKA::DATA::Token VKAParser::advance() {
-        if (!isAtEnd()) {
-            m_cursor++;
-            return m_tokens[m_cursor - 1];
-        }
-        return VKA::DATA::Token{ VKA::DATA::Tokentype::Unknown, "EOF", 0, 0, "" };
-    }
-
-    bool VKAParser::match(VKA::DATA::Tokentype type, const std::string& text) {
-        if (isAtEnd()) return false;
-
-        if (peek().type == type) {
-            if (text.empty() || peek().text == text) {
-                advance();
-                return true;
+            if (isCmd && m_tokens[i + 1].text == "(") {
+                parseCommandCall(tree, i, endIdx, parentId, scope, "");
+                return;
             }
         }
-        return false;
+
+        const uint32_t exprId = addNode(
+            tree, ASTNodeType::Expression, "expression",
+            m_tokens[beginIdx].startByte, m_tokens[endIdx - 1].endByte,
+            parentId, "", scope, ExpressionNodeData{ tokenTextRange(beginIdx, endIdx), false }
+        );
+        addEnumReferenceNodes(tree, beginIdx, endIdx, exprId, scope);
     }
 
-    VKA::DATA::Token VKAParser::consume(VKA::DATA::Tokentype type, const std::string& errMsg) {
-        if (peek().type == type) return advance();
-        VKA_DEBUG_MSG(errMsg + " Found: " << peek().text + " (line: " + std::to_string(peek().line) + ")");
-        return VKA::DATA::Token{ VKA::DATA::Tokentype::Unknown, "ERROR", 0, 0, "" };
-    }
-
-    VKA::DATA::Token VKAParser::consumeText(const std::string& text, const std::string& errMsg) {
-        if (peek().text == text) return advance();
-        VKA_DEBUG_MSG(errMsg + " Found: " << peek().text + " (line: " + std::to_string(peek().line) + ")");
-        return VKA::DATA::Token{ VKA::DATA::Tokentype::Unknown, "ERROR", 0, 0, "" };
-    }
-
-    void VKAParser::flatasttree(uint32_t nodeid, uint32_t parentoutpin, VKA::DATA::ASTTree& tree, VKA::DATA::GraphContext& ctx) {
-        // O(1) 
-        VKA::DATA::ASTNode* nodePtr = nullptr;
-        for (auto& n : tree.astnodes) {
-            if (n.id == nodeid) {
-                nodePtr = &n;
+    bool VKAParser::tryParseDeclaration(ASTTree& tree, size_t beginIdx, size_t endIdx, uint32_t parentId, const std::string& scope) {
+        size_t typeIdx = endIdx;
+        for (size_t i = beginIdx; i < endIdx; ++i) {
+            const auto& tok = m_tokens[i];
+            const bool isVkType = tok.type == Tokentype::Vktype || (tok.text.size() > 2 && tok.text[0] == 'V' && tok.text[1] == 'k');
+            if (isVkType || tok.text == "auto") {
+                typeIdx = i;
                 break;
             }
         }
-        if (!nodePtr) return;
-        const auto& node = *nodePtr;
+        if (typeIdx == endIdx || typeIdx + 1 >= endIdx) return false;
 
-        if (parentoutpin != UINT32_MAX && node.input_pin_id != UINT32_MAX) {
-            ctx.createLink(parentoutpin, node.input_pin_id);
+        size_t nameIdx = typeIdx + 1;
+        while (nameIdx < endIdx && (m_tokens[nameIdx].text == "*" || m_tokens[nameIdx].text == "&" || m_tokens[nameIdx].text == "const")) {
+            ++nameIdx;
+        }
+        if (nameIdx >= endIdx || m_tokens[nameIdx].type != Tokentype::Identifier) return false;
+
+        const std::string& typeName = m_tokens[typeIdx].text;
+        const std::string& varName = m_tokens[nameIdx].text;
+
+        VulkanTypeCategory category = VulkanTypeCategory::Unknown;
+        if (m_context) {
+            if (auto it = m_context->typecategories.find(typeName); it != m_context->typecategories.end()) category = it->second;
+            else if (m_context->structspecs.count(typeName)) category = VulkanTypeCategory::Struct;
+            else if (m_context->handlespecs.count(typeName)) category = VulkanTypeCategory::Handle;
+            else if (m_context->enumtypespecs.count(typeName)) category = VulkanTypeCategory::Enum;
+            else if (m_context->bitmaskspecs.count(typeName)) category = VulkanTypeCategory::Bitmask;
         }
 
-        switch (node.type) {
-        case VKA::DATA::ASTNodeType::FunctionCall: {
-            const auto& funcData = std::get<VKA::DATA::FunctionCallNodeData>(node.data);
-            for (auto argNodeId : funcData.arguments_indices) {
-                flatasttree(argNodeId, node.output_pin_id, tree, ctx);
-            }
-            break;
-        }
-        case VKA::DATA::ASTNodeType::VariableDecl: {
-            const auto& varData = std::get<VKA::DATA::VariableDeclNodeData>(node.data);
-            if (varData.init_expression != UINT32_MAX) {
-                flatasttree(varData.init_expression, node.output_pin_id, tree, ctx);
-            }
-            break;
-        }
-        case VKA::DATA::ASTNodeType::Block: {
-            const auto& blockData = std::get<VKA::DATA::BlockNodeData>(node.data);
-            for (auto stmtId : blockData.statements_indices) {
-                flatasttree(stmtId, node.output_pin_id, tree, ctx);
-            }
-            break;
-        }
-        default:
-            break;
-        }
-    }
+        const uint32_t declId = addNode(
+            tree, ASTNodeType::VariableDecl, "vulkan_variable_decl",
+            m_tokens[beginIdx].startByte, m_tokens[endIdx - 1].endByte,
+            parentId, "", scope, VariableDeclNodeData{ typeName, varName, kNoNode }
+        );
+        addNode(
+            tree, ASTNodeType::VulkanTypeRef, "vulkan_type_ref",
+            m_tokens[typeIdx].startByte, m_tokens[typeIdx].endByte,
+            declId, "type", scope, VulkanTypeRefNodeData{ typeName, category }
+        );
 
-    void VKAParser::layoutASTTree(uint32_t nodeid, float depth_y, float& current_x, VKA::DATA::ASTTree& tree) {
-        VKA::DATA::ASTNode* nodePtr = nullptr;
-        for (auto& n : tree.astnodes) {
-            if (n.id == nodeid) {
-                nodePtr = &n;
+        for (size_t i = nameIdx + 1; i < endIdx; ++i) {
+            if (m_tokens[i].text == "{" || m_tokens[i].text == "=") {
+                const size_t initBegin = (m_tokens[i].text == "=" && i + 1 < endIdx) ? i + 1 : i;
+                const size_t initEnd = (m_tokens[endIdx - 1].text == ";") ? endIdx - 1 : endIdx;
+                const uint32_t initId = parseInitializer(tree, initBegin, initEnd, declId, scope, typeName, varName);
+                if (auto* declData = std::get_if<VariableDeclNodeData>(&tree.astnodes[treeIndexOf(tree, declId)].data)) {
+                    declData->init_expression = initId;
+                }
                 break;
-            }
-        }
-        if (!nodePtr) return;
-
-        const float X_SPACING = 220.0f;
-        const float Y_SPACING = 140.0f;
-
-        std::vector<uint32_t> children_indices;
-
-        switch (nodePtr->type) {
-        case VKA::DATA::ASTNodeType::FunctionCall: {
-            const auto& funcData = std::get<VKA::DATA::FunctionCallNodeData>(nodePtr->data);
-            children_indices = funcData.arguments_indices;
-            break;
-        }
-        case VKA::DATA::ASTNodeType::VariableDecl: {
-            const auto& varData = std::get<VKA::DATA::VariableDeclNodeData>(nodePtr->data);
-            if (varData.init_expression != UINT32_MAX) {
-                children_indices.push_back(varData.init_expression);
-            }
-            break;
-        }
-        case VKA::DATA::ASTNodeType::Block: {
-            const auto& blockData = std::get<VKA::DATA::BlockNodeData>(nodePtr->data);
-            children_indices = blockData.statements_indices;
-            break;
-        }
-        default:
-            break;
-        }
-
-        if (!children_indices.empty()) {
-            float start_x = current_x;
-            for (auto childId : children_indices) {
-                layoutASTTree(childId, depth_y + Y_SPACING, current_x, tree);
-            }
-            float end_x = current_x - X_SPACING;
-            nodePtr->pos_x = (start_x + end_x) / 2.0f;
-        }
-        else {
-            nodePtr->pos_x = current_x;
-            current_x += X_SPACING;
-        }
-
-        nodePtr->pos_y = depth_y;
-    }
-
-    bool VKAParser::isRootNode(uint32_t nodeid, const VKA::DATA::ASTTree& tree) {
-        for (const auto& n : tree.astnodes) {
-            if (n.type == VKA::DATA::ASTNodeType::FunctionCall) {
-                const auto& data = std::get<VKA::DATA::FunctionCallNodeData>(n.data);
-                for (auto id : data.arguments_indices) if (id == nodeid) return false;
-            }
-            else if (n.type == VKA::DATA::ASTNodeType::VariableDecl) {
-                const auto& data = std::get<VKA::DATA::VariableDeclNodeData>(n.data);
-                if (data.init_expression == nodeid) return false;
             }
         }
         return true;
     }
 
-    void VKAParser::buildGraphLayout(VKA::DATA::ASTTree& tree, VKA::DATA::GraphContext& ctx) {
-        float start_x = 50.0f;
-        float start_y = 50.0f;
+    uint32_t VKAParser::parseInitializer(ASTTree& tree, size_t beginIdx, size_t endIdx, uint32_t parentId, const std::string& scope, const std::string& typeName, const std::string& varName) {
+        if (beginIdx >= endIdx) return kNoNode;
 
-        for (auto& node : tree.astnodes) {
-            if (isRootNode(node.id, tree)) {
-                layoutASTTree(node.id, start_y, start_x, tree);
-            }
+        const bool hasStructSpec = m_context && m_context->structspecs.count(typeName) != 0;
+        if (hasStructSpec && m_tokens[beginIdx].text == "{") {
+            const uint32_t structInitId = addNode(
+                tree, ASTNodeType::VulkanStructInit, "vulkan_struct_init",
+                m_tokens[beginIdx].startByte, m_tokens[endIdx - 1].endByte,
+                parentId, "initializer", scope, VulkanStructInitNodeData{ typeName, varName, {} }
+            );
+            parseStructInitializerMembers(tree, beginIdx, endIdx, structInitId, scope, typeName);
+            return structInitId;
         }
 
-        for (auto& node : tree.astnodes) {
-            if (isRootNode(node.id, tree)) {
-                flatasttree(node.id, UINT32_MAX, tree, ctx);
+        const uint32_t exprId = addNode(
+            tree, ASTNodeType::Expression, "initializer",
+            m_tokens[beginIdx].startByte, m_tokens[endIdx - 1].endByte,
+            parentId, "initializer", scope, ExpressionNodeData{ tokenTextRange(beginIdx, endIdx), false }
+        );
+        addEnumReferenceNodes(tree, beginIdx, endIdx, exprId, scope);
+        for (size_t i = beginIdx; i + 1 < endIdx; ++i) {
+            if (m_tokens[i].type == Tokentype::Vkcommand && m_tokens[i + 1].text == "(")
+                parseCommandCall(tree, i, endIdx, exprId, scope, "value");
+        }
+        return exprId;
+    }
+
+    void VKAParser::parseStructInitializerMembers(ASTTree& tree, size_t beginIdx, size_t endIdx, uint32_t structInitId, const std::string& scope, const std::string& typeName) {
+        const size_t closeBrace = std::min(matchingTokenForward(beginIdx, endIdx, "{", "}"), endIdx);
+        const VulkanStructSpec* structSpec = nullptr;
+        if (m_context) {
+            if (auto it = m_context->structspecs.find(typeName); it != m_context->structspecs.end()) structSpec = &it->second;
+        }
+
+        size_t memberBegin = beginIdx + 1;
+        size_t position = 0;
+        while (memberBegin < closeBrace) {
+            int depth = 0;
+            size_t memberEnd = memberBegin;
+            for (; memberEnd < closeBrace; ++memberEnd) {
+                const std::string& t = m_tokens[memberEnd].text;
+                if (t == "{" || t == "(" || t == "[") ++depth;
+                else if (t == "}" || t == ")" || t == "]") --depth;
+                else if (t == "," && depth == 0) break;
+            }
+
+            if (memberBegin < memberEnd) {
+                std::string memberName;
+                size_t valBegin = memberBegin;
+                if (m_tokens[memberBegin].text == "." && memberBegin + 1 < memberEnd) {
+                    memberName = m_tokens[memberBegin + 1].text;
+                    valBegin = memberBegin + 2;
+                    if (valBegin < memberEnd && m_tokens[valBegin].text == "=") ++valBegin;
+                }
+                else if (structSpec && position < structSpec->members.size()) {
+                    memberName = structSpec->members[position].name;
+                }
+                ++position;
+
+                const std::string label = memberName.empty() ? collapseToSingleLine(tokenTextRange(memberBegin, memberEnd)) : typeName + "::" + memberName;
+                const uint32_t memberId = addNode(
+                    tree, ASTNodeType::Syntax, "vulkan_struct_member_init",
+                    m_tokens[memberBegin].startByte, m_tokens[memberEnd - 1].endByte,
+                    structInitId, memberName.empty() ? "member" : memberName, scope,
+                    SyntaxNodeData{ "vulkan_struct_member_init", label }
+                );
+
+                if (structSpec && !memberName.empty() && !structSpec->findMember(memberName)) {
+                    ASTNode& memberNode = tree.astnodes[treeIndexOf(tree, memberId)];
+                    memberNode.status = NodeStatus::Warning;
+                    memberNode.statusMsg = "Member is not present in vk.xml spec for " + typeName;
+                    m_globalData.parserlogs.push_back(m_filepath + ":" + std::to_string(memberNode.line) + ": " + memberNode.statusMsg);
+                }
+                addEnumReferenceNodes(tree, valBegin, memberEnd, memberId, scope);
+            }
+            memberBegin = memberEnd + 1;
+        }
+    }
+
+    bool VKAParser::tryParseMemberAssignment(ASTTree& tree, size_t beginIdx, size_t endIdx, uint32_t parentId, const std::string& scope) {
+        size_t eqIdx = endIdx;
+        for (size_t i = beginIdx; i < endIdx; ++i) {
+            if (m_tokens[i].text == "=") { eqIdx = i; break; }
+        }
+        if (eqIdx == endIdx || beginIdx + 2 >= eqIdx) return false;
+
+        size_t memberIdx = endIdx;
+        for (size_t i = beginIdx; i + 1 < eqIdx; ++i) {
+            if (m_tokens[i].text == "." || m_tokens[i].text == "->") memberIdx = i + 1;
+        }
+        if (memberIdx == endIdx || memberIdx >= eqIdx) return false;
+
+        const uint32_t assignId = addNode(
+            tree, ASTNodeType::VulkanMemberAccess, "vulkan_member_assignment",
+            m_tokens[beginIdx].startByte, m_tokens[endIdx - 1].endByte,
+            parentId, "", scope, ExpressionNodeData{ tokenTextRange(beginIdx, endIdx), false }
+        );
+        addEnumReferenceNodes(tree, eqIdx + 1, endIdx, assignId, scope);
+        return true;
+    }
+
+    uint32_t VKAParser::parseCommandCall(ASTTree& tree, size_t cmdIdx, size_t endIdx, uint32_t parentId, const std::string& scope, const std::string& role) {
+        const size_t closeParen = matchingTokenForward(cmdIdx + 1, endIdx, "(", ")");
+        const uint32_t endByte = closeParen < endIdx ? m_tokens[closeParen].endByte : m_tokens[cmdIdx].endByte;
+        const std::string& cmdName = m_tokens[cmdIdx].text;
+
+        const uint32_t callId = addNode(
+            tree, ASTNodeType::FunctionCall, "vulkan_command_call",
+            m_tokens[cmdIdx].startByte, endByte, parentId, role, scope,
+            FunctionCallNodeData{ cmdName, {} }
+        );
+
+        if (!m_context || !m_context->commandspecs.count(cmdName)) {
+            ASTNode& callNode = tree.astnodes[treeIndexOf(tree, callId)];
+            callNode.status = NodeStatus::Warning;
+            callNode.statusMsg = "Vulkan-like command was not found in vk.xml data";
+            m_globalData.parserlogs.push_back(m_filepath + ":" + std::to_string(callNode.line) + ": " + callNode.statusMsg + ": " + cmdName);
+        }
+
+        size_t argBegin = cmdIdx + 2;
+        size_t argIndex = 0;
+        while (argBegin < closeParen) {
+            int depth = 0;
+            size_t argEnd = argBegin;
+            for (; argEnd < closeParen; ++argEnd) {
+                const std::string& t = m_tokens[argEnd].text;
+                if (t == "(" || t == "{" || t == "[") ++depth;
+                else if (t == ")" || t == "}" || t == "]") --depth;
+                else if (t == "," && depth == 0) break;
+            }
+
+            if (argBegin < argEnd) {
+                const uint32_t argId = addNode(
+                    tree, ASTNodeType::Expression, "argument",
+                    m_tokens[argBegin].startByte, m_tokens[argEnd - 1].endByte,
+                    callId, "arg" + std::to_string(argIndex), scope,
+                    ExpressionNodeData{ tokenTextRange(argBegin, argEnd), m_tokens[argBegin].text == "&" }
+                );
+                if (auto* callData = std::get_if<FunctionCallNodeData>(&tree.astnodes[treeIndexOf(tree, callId)].data)) {
+                    callData->arguments_indices.push_back(argId);
+                }
+                addEnumReferenceNodes(tree, argBegin, argEnd, argId, scope);
+            }
+            ++argIndex;
+            argBegin = argEnd + 1;
+        }
+        return callId;
+    }
+
+    void VKAParser::addEnumReferenceNodes(ASTTree& tree, size_t beginIdx, size_t endIdx, uint32_t parentId, const std::string& scope) {
+        for (size_t i = beginIdx; i < endIdx; ++i) {
+            const auto& tok = m_tokens[i];
+            if (tok.type != Tokentype::Vkenum && tok.text.rfind("VK_", 0) != 0) continue;
+
+            std::string owner;
+            if (m_context) {
+                if (auto it = m_context->enumvalueowners.find(tok.text); it != m_context->enumvalueowners.end()) owner = it->second;
+            }
+            addNode(
+                tree, ASTNodeType::VulkanEnumRef, "vulkan_enum_ref",
+                tok.startByte, tok.endByte, parentId, "enum", scope,
+                VulkanEnumRefNodeData{ tok.text, owner }
+            );
+        }
+    }
+
+    // -- MAKING GRAPHS
+
+    static std::unordered_map<uint32_t, size_t> buildNodeIndex(const ASTTree& tree) {
+        std::unordered_map<uint32_t, size_t> index;
+        index.reserve(tree.astnodes.size());
+        for (size_t i = 0; i < tree.astnodes.size(); ++i) index.emplace(tree.astnodes[i].id, i);
+        return index;
+    }
+
+    bool VKAParser::isRootNode(uint32_t nodeid, const ASTTree& tree) {
+        for (const ASTNode& node : tree.astnodes) if (node.id == nodeid) return node.parent_id == kNoNode;
+        return false;
+    }
+
+    void VKAParser::flatasttree(uint32_t nodeid, uint32_t parentoutpin, ASTTree& tree, GraphContext& ctx) {
+        const auto indexByNodeId = buildNodeIndex(tree);
+        std::unordered_set<uint64_t> existingEdges;
+        for (const LinkArrow& link : ctx.links) existingEdges.insert((uint64_t(link.startnpinid) << 32) | link.endpinid);
+
+        std::unordered_set<uint32_t> visited;
+        std::vector<std::pair<uint32_t, uint32_t>> pending{ {nodeid, parentoutpin} };
+
+        while (!pending.empty()) {
+            auto [curId, parentPin] = pending.back();
+            pending.pop_back();
+
+            const auto it = indexByNodeId.find(curId);
+            if (it == indexByNodeId.end() || !visited.insert(curId).second) continue;
+
+            const ASTNode& node = tree.astnodes[it->second];
+            if (parentPin != kNoNode && node.input_pin_id != kNoNode && existingEdges.insert((uint64_t(parentPin) << 32) | node.input_pin_id).second) {
+                ctx.createLink(parentPin, node.input_pin_id);
+            }
+
+            for (uint32_t childId : node.children_indices) pending.emplace_back(childId, node.output_pin_id);
+        }
+    }
+
+    void VKAParser::layoutASTTree(uint32_t nodeid, float depth_y, float& current_x, ASTTree& tree) {
+        const auto indexByNodeId = buildNodeIndex(tree);
+        std::unordered_set<uint32_t> visited;
+        std::vector<std::pair<uint32_t, float>> pending{ {nodeid, depth_y} };
+
+        while (!pending.empty()) {
+            auto [curId, curDepth] = pending.back();
+            pending.pop_back();
+
+            const auto it = indexByNodeId.find(curId);
+            if (it == indexByNodeId.end() || !visited.insert(curId).second) continue;
+
+            ASTNode& node = tree.astnodes[it->second];
+            node.pos_x = curDepth;
+            node.pos_y = current_x;
+            current_x += 150.0f;
+
+            for (auto rIt = node.children_indices.rbegin(); rIt != node.children_indices.rend(); ++rIt) {
+                pending.emplace_back(*rIt, curDepth + 520.0f);
             }
         }
     }
 
-}// VKA::PARSER::CUSTOM
+    void VKAParser::buildGraphLayout(ASTTree& tree, GraphContext& ctx) {
+        ctx.links.clear();
+        ctx.pin_map.clear();
+        ctx.nextlinkid = 1;
+
+        const auto indexByNodeId = buildNodeIndex(tree);
+        for (const ASTNode& node : tree.astnodes) {
+            ctx.pin_map.emplace(node.input_pin_id, Pin{ node.input_pin_id, node.id, PinKind::Input, node.role });
+            ctx.pin_map.emplace(node.output_pin_id, Pin{ node.output_pin_id, node.id, PinKind::Output, node.children_indices.empty() ? "" : "Children" });
+
+            std::unordered_set<uint32_t> linkedChildren;
+            for (uint32_t childId : node.children_indices) {
+                const auto childIt = indexByNodeId.find(childId);
+                if (childIt != indexByNodeId.end() && linkedChildren.insert(childId).second) {
+                    ctx.createLink(node.output_pin_id, tree.astnodes[childIt->second].input_pin_id);
+                }
+            }
+        }
+
+        float layoutY = 50.0f;
+        for (const ASTNode& node : tree.astnodes) {
+            if (node.parent_id == kNoNode) layoutASTTree(node.id, 50.0f, layoutY, tree);
+        }
+    }
+
+} // VKA::PARSER::CUSTOM

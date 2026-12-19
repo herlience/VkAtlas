@@ -2,8 +2,12 @@
 build/
 bin/
 out/
+media/*
+tests/*
+!tests/debugger_tests.cpp
 .vs/
 .vscode/
+.openclaw/
 x64/
 x86/
 Debug/
@@ -24,3 +28,8 @@ VkAtlas/Release/
 .idea/
 *.user
 *.vcxproj.user
+
+# local UI state
+imgui.ini
+NodeEditor.json
+vka_spec.bin
