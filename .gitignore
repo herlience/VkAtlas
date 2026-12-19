@@ -6,12 +6,7 @@ media/*
 tests/*
 !tests/debugger_tests.cpp
 .vs/
-.vscode/*
 .vscode/
-!.vscode/settings.json
-!.vscode/tasks.json
-!.vscode/launch.json
-.openclaw/*
 .openclaw/
 x64/
 x86/
