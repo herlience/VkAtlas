@@ -35,7 +35,7 @@ namespace VKA::UI {
 
     class nodeEditor {
     public:
-        inline nodeEditor();
+        nodeEditor() = default;
         inline ~nodeEditor();
 
         inline void draw(const VKA::DATA::ASTTree& tree, const VKA::DATA::GraphContext& ctx, const char* title = "AST Node Editor");
@@ -84,7 +84,6 @@ namespace VKA::UI {
         bool m_needsLayout = true;
         size_t m_lastNodeCount = 0;
 
-        bool m_styleApplied = false;
         bool m_visualsDirty = true;
         size_t m_visualLinkCount = 0;
         size_t m_visualPinMapCount = 0;
@@ -486,15 +485,18 @@ namespace VKA::UI {
         }
     }
 
-    inline nodeEditor::nodeEditor() {
-        if (!m_ctx) m_ctx = ed::CreateEditor();
-    }
-
     inline nodeEditor::~nodeEditor() {
         if (m_ctx) { ed::DestroyEditor(m_ctx); m_ctx = nullptr; }
     }
 
     inline void nodeEditor::clearLayout() {
+        if (m_ctx) {
+            ed::DestroyEditor(m_ctx);
+            m_ctx = nullptr;
+        }
+        m_detailsNode = ed::NodeId();
+        m_tooltipNode = ed::NodeId();
+        m_tooltipTimer = 0.0f;
         m_needsLayout = true;
         m_visualsDirty = true;
     }
@@ -716,6 +718,11 @@ namespace VKA::UI {
                 const std::string& source = n.source_text.empty() ? e->text : n.source_text;
                 v.value = detail::FitText(source, 280.0f);
                 v.title = detail::FitText(source, 340.0f);
+            }
+            else if (const auto* fn = std::get_if<FunctionDefinitionNodeData>(&n.data)) {
+                v.title = detail::FitText(fn->function_name, 340.0f);
+                v.inCategory = PinCategory::Exec;
+                v.outCategory = PinCategory::Array;
             }
             else if (const auto* syntax = std::get_if<SyntaxNodeData>(&n.data)) {
                 v.title = detail::FitText(syntax->label.empty() ? n.source_text : syntax->label, 340.0f);
@@ -1118,32 +1125,33 @@ namespace VKA::UI {
         for (size_t depth = 1; depth < x.size(); ++depth) x[depth] = x[depth - 1] + widths[depth - 1] + 80.0f;
         for (const Placement& item : order) {
             const auto& n = tree.astnodes[item.index];
-            const ImVec2 pos(x[item.depth], item.y);
+            const ImVec2 pos(x[item.depth] + 32.0f, item.y + 32.0f);
             m_visuals[item.index].cachedPos = pos;
             ed::SetNodePosition(ed::NodeId(static_cast<uintptr_t>(detail::packNodeId(tree.treeid, n.id))), pos);
         }
     }
 
     inline void nodeEditor::draw(const VKA::DATA::ASTTree& tree, const VKA::DATA::GraphContext& ctx, const char* title) {
-        if (!m_ctx) m_ctx = ed::CreateEditor();
-
-        ed::SetCurrentEditor(m_ctx);
-
-        if (!m_styleApplied) {
-            applyBlueprintStyle();
-            m_styleApplied = true;
-        }
-
         const bool treeChanged = m_visualTreeId != tree.treeid;
+        ImGui::PushID(title);
+        if (ImGui::Button("Arrange hierarchy") || treeChanged) clearLayout();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Reset layout and return to the first node");
+
+        if (!m_ctx) {
+            ed::Config config;
+            config.SettingsFile = nullptr;
+            m_ctx = ed::CreateEditor(&config);
+            ed::SetCurrentEditor(m_ctx);
+            applyBlueprintStyle();
+        }
+        else ed::SetCurrentEditor(m_ctx);
+
         const bool scaleChanged = m_cachedFontScale != ImGui::GetIO().FontGlobalScale;
         if (m_visualsDirty || m_visuals.size() != tree.astnodes.size() || m_visualLinkCount != ctx.links.size()
             || m_visualPinMapCount != ctx.pin_map.size() || treeChanged || scaleChanged) {
             rebuildVisuals(tree, ctx);
             m_needsLayout = true;
         }
-        if (treeChanged) { m_detailsNode = ed::NodeId(); m_tooltipNode = ed::NodeId(); }
-        ImGui::PushID(title);
-        if (ImGui::Button("Arrange hierarchy")) m_needsLayout = true;
         ImGui::SameLine();
         const bool fitGraph = ImGui::Button("Fit graph");
         ImGui::SameLine();
@@ -1159,6 +1167,7 @@ namespace VKA::UI {
         const ImVec2 graphSize(sideDetails ? ImMax(1.0f, available.x - detailsW - gap) : available.x,
             m_showDetails && !sideDetails ? ImMax(100.0f, available.y - detailsH - ImGui::GetStyle().ItemSpacing.y) : available.y);
 
+        const ImVec2 editorScreenPos = ImGui::GetCursorScreenPos();
         ed::Begin("ASTNodeEditor", graphSize);
         if (m_needsLayout || m_lastNodeCount != tree.astnodes.size()) {
             calculateNodeLayout(tree);
@@ -1167,7 +1176,6 @@ namespace VKA::UI {
         }
 
         const float zoom = ed::GetCurrentZoom();
-        const ImVec2 editorScreenPos = ImGui::GetWindowPos();
         const ImVec2 canvasMin = ed::ScreenToCanvas(editorScreenPos) - ImVec2(250.0f, 250.0f);
         const ImVec2 canvasMax = ed::ScreenToCanvas(editorScreenPos + graphSize) + ImVec2(250.0f, 250.0f);
 
@@ -1192,7 +1200,8 @@ namespace VKA::UI {
             const bool inView = (nMax.x >= canvasMin.x && nMin.x <= canvasMax.x &&
                 nMax.y >= canvasMin.y && nMin.y <= canvasMax.y);
 
-            if (!inView && !isSelected && hoveredNode != nodeId) {
+            // NavigateToContent only measures nodes submitted in this frame.
+            if (!fitGraph && !inView && !isSelected && hoveredNode != nodeId) {
                 continue;
             }
 

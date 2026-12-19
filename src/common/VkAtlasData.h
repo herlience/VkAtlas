@@ -38,36 +38,48 @@ namespace VKA::DATA {
 		std::string text;
 		uint32_t line = 0;
 		uint32_t column = 0;
+		uint32_t startByte = 0;
+		uint32_t endByte = 0;
 		std::string filepath;
+	};
+
+	struct TrackedValue {
+		uint64_t value = 0;
+		bool known = false;
+		bool isAddress = false;
 	};
 
 	struct SymbolEntry {
 		uint32_t declNodeId = UINT32_MAX;
-		uint32_t lastModifiedNodeId = UINT32_MAX;
+		uint32_t blockId = UINT32_MAX;
+		uint32_t stateIndex = UINT32_MAX;
 		std::string typeName;
 		std::string variableName;
-		std::string scope;
-
 		uint64_t typeID = 0;     // 64-bit FNV-1a Hash
-		uint64_t resolvedValue = 0;
-		bool     isOwnedHandle = false;
-		bool     isDestroyed = false;
-
-		uint64_t values[64] = { 0 };
-		uint64_t assignedMask = 0;
-		uint32_t memberNodeIds[64] = { 0 };
+		TrackedValue resolvedValue;
+		bool isOwnedHandle = false;
 	};
 
 	enum class TrackedExprKind : uint8_t {
 		StructInit,
 		MemberAssign,
-		VulkanCall
+		VulkanCall,
+		HandleEscape,
+		HandleReset
 	};
 
 	struct TrackedExpression {
 		uint32_t nodeId = UINT32_MAX;
-		TrackedExprKind kind;
-		std::string targetSymbolKey;
+		uint32_t symbolIndex = UINT32_MAX;
+		uint32_t firstArg = 0;
+		TrackedExprKind kind = TrackedExprKind::StructInit;
+		uint8_t memberIdx = 0;
+		TrackedValue value;
+	};
+
+	struct TrackedArgument {
+		uint32_t symbolIndex = UINT32_MAX;
+		TrackedValue value;
 	};
 
 	struct MacroDefinition {
@@ -183,6 +195,12 @@ namespace VKA::DATA {
 		std::vector<uint32_t> arguments_indices;
 	};
 
+	struct FunctionDefinitionNodeData {
+		std::string function_name;
+		std::string return_type;
+		bool noParameters = false;
+	};
+
 	struct ExpressionNodeData {
 		std::string text;
 		bool is_address_of = false;
@@ -217,7 +235,7 @@ namespace VKA::DATA {
 
 		ASTNodeType type = ASTNodeType::Expression;
 
-		std::variant<BlockNodeData, VariableDeclNodeData, FunctionCallNodeData, ExpressionNodeData, SyntaxNodeData, VulkanStructInitNodeData, VulkanEnumRefNodeData, VulkanTypeRefNodeData> data;
+		std::variant<BlockNodeData, VariableDeclNodeData, FunctionCallNodeData, FunctionDefinitionNodeData, ExpressionNodeData, SyntaxNodeData, VulkanStructInitNodeData, VulkanEnumRefNodeData, VulkanTypeRefNodeData> data;
 
 		std::vector<uint32_t> children_indices;
 		uint32_t parent_id = UINT32_MAX;
@@ -240,6 +258,7 @@ namespace VKA::DATA {
 		uint32_t output_pin_id = UINT32_MAX;
 
 		NodeStatus status = NodeStatus::Success;
+		bool debuggerStatus = false;
 		std::string statusMsg;
 	};
 
@@ -434,6 +453,20 @@ namespace VKA::DATA {
 		std::vector<std::string> enums;
 		std::vector<std::string> requiredfeatures;
 		std::string comment;
+	};
+
+	// -- DEBUGGER
+
+	struct DiagnosticIssue {
+		uint32_t nodeId = UINT32_MAX;
+		uint32_t callNodeId = UINT32_MAX;
+		uint32_t vuidIndex = UINT32_MAX;
+		VKA::DATA::NodeStatus severity = VKA::DATA::NodeStatus::Error;
+		std::string ruleId;
+		std::string message;
+		std::string found;
+		std::string expected;
+		std::string source;
 	};
 
 	// -- GRAPH CONTEXT 

@@ -150,6 +150,7 @@ opengl32.lib;%(AdditionalDependencies)</AdditionalDependencies>
   </ItemDefinitionGroup>
   <ItemGroup>
     <None Include=".gitignore" />
+    <None Include="build.bat" />
     <None Include="README.md" />
   </ItemGroup>
   <ItemGroup>
@@ -158,6 +159,7 @@ opengl32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     <ClInclude Include="src\common\vkainfo.h" />
     <ClInclude Include="src\parser\VKACustomParser\VKAParserTypes.hpp" />
     <ClInclude Include="src\parser\VKACustomParser\VKASpecCache.hpp" />
+    <ClInclude Include="src\parser\VKACustomParser\VKAValidUsage.hpp" />
     <ClInclude Include="src\ui\nodeEditor.h" />
     <ClInclude Include="src\common\VkAtlasData.h" />
     <ClInclude Include="src\ui\window.h" />
@@ -174,7 +176,6 @@ opengl32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     <ClInclude Include="three-party\pugixml\pugiconfig.hpp" />
     <ClInclude Include="three-party\pugixml\pugixml.hpp" />
     <ClInclude Include="src\parser\VKACustomParser\VKALexer.hpp" />
-    <ClInclude Include="src\parser\VKACustomParser\VKAPreprocessor.hpp" />
     <ClInclude Include="src\parser\VKACustomParser\VKAParser.hpp" />
     <ClInclude Include="src\parser\VKACustomParser\VKAResource.hpp" />
     <ClInclude Include="src\parser\VKACustomParser\VKADebugger.hpp" />
@@ -198,10 +199,11 @@ opengl32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     <ClCompile Include="src\parser\XMLParsing.cpp" />
     <ClCompile Include="three-party\pugixml\pugixml.cpp" />
     <ClCompile Include="src\parser\VKACustomParser\VKALexer.cpp" />
-    <ClCompile Include="src\parser\VKACustomParser\VKAPreprocessor.cpp" />
     <ClCompile Include="src\parser\VKACustomParser\VKAParser.cpp" />
     <ClCompile Include="src\parser\VKACustomParser\VKAResource.cpp" />
     <ClCompile Include="src\parser\VKACustomParser\VKADebugger.cpp" />
+    <ClCompile Include="src\parser\VKACustomParser\VKAValidUsage.cpp" />
+    <ClCompile Include="src\parser\VKACustomParser\VKASpecCache.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
